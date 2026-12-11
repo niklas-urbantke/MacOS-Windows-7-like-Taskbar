@@ -18,6 +18,14 @@ final class WindowSpaceReserver {
     private var timer: Timer?
     private(set) var enabled = false
 
+    /// The AX queries run here, never on the main thread: a slow or hanging app would otherwise
+    /// freeze the taskbar for as long as it takes to answer (the AX default timeout is 6 s).
+    private let queue = DispatchQueue(label: "de.batix.win7taskbar.spaceReserver", qos: .utility)
+    private var passRunning = false                 // main thread only
+    /// Apps that didn't answer in time are left alone for a while (queue only).
+    private var backoff: [pid_t: Date] = [:]
+    private static let appTimeout: Float = 0.3
+
     private init() {
         let firstRun = UserDefaults.standard.object(forKey: key) == nil
         if firstRun {
@@ -101,20 +109,40 @@ final class WindowSpaceReserver {
         }
     }
 
+    /// One pass: screen geometry and the app list are read on the main thread, the AX work runs on
+    /// `queue`. A new pass only starts once the previous one has finished.
     private func enforce() {
-        guard AXIsProcessTrusted() else { return }
+        guard !passRunning, AXIsProcessTrusted() else { return }
         let all = areas()
         guard all.contains(where: { $0.hasBar }) else { return }
         let myPID = getpid()
+        let apps = NSWorkspace.shared.runningApplications
+        passRunning = true
+        queue.async { [weak self] in
+            // activationPolicy asks LaunchServices per app, so it is read here, off the main thread too.
+            let pids = apps.filter { $0.activationPolicy == .regular && $0.processIdentifier != myPID }
+                .map { $0.processIdentifier }
+            self?.enforce(pids: pids, areas: all)
+            DispatchQueue.main.async { self?.passRunning = false }
+        }
+    }
 
-        for app in NSWorkspace.shared.runningApplications
-        where app.activationPolicy == .regular && app.processIdentifier != myPID {
-            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    private func enforce(pids: [pid_t], areas all: [Area]) {
+        let now = Date()
+        backoff = backoff.filter { $0.value > now && pids.contains($0.key) }
+        for pid in pids where backoff[pid] == nil {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, Self.appTimeout)
             var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
-                  let windows = value as? [AXUIElement] else { continue }
+            let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
+            if err == .cannotComplete {
+                backoff[pid] = now.addingTimeInterval(10)   // busy or hanging: try again in 10 s
+                continue
+            }
+            guard err == .success, let windows = value as? [AXUIElement] else { continue }
 
             for win in windows {
+                AXUIElementSetMessagingTimeout(win, Self.appTimeout)
                 clamp(win, all)
             }
         }
